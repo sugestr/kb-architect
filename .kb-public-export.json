@@ -1,8 +1,8 @@
 {
   "config_sha256": "3842f98449f7fc47282f62bb87aa59de2ee281658bd0ea333190410b65c5f266",
-  "payload_tree_sha256": "f841d62a1ae743915721bb875630187c30d5e870e5791fd83bb7cef5e002cd09",
+  "payload_tree_sha256": "02828c5fc2cddab89676adb8d38ebcc87cf1fb46094a443706438bc28b7370a1",
   "schema": 1,
-  "source_commit": "d36cb78a53b259df0d7bb4dd9862f66306cd02b0",
+  "source_commit": "ad04dcc263985537e9ce2941e98ea330f28c6dbc",
   "source_repository": "sugestr/kb-architect-lab",
-  "version": "8.4.0"
+  "version": "8.4.1"
 }

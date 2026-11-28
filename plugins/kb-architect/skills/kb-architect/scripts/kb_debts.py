@@ -189,6 +189,69 @@ def envelopes(root):
     return os.path.relpath(inbox, root), out
 
 
+# 8.4.1 (проекты компаний, обзор 18.11.2026): партию пакетов принимают одной строкой журнала приёмки —
+# «`dropbox-00…07, 99-final` — принят» или «`_inbox/2026-11-01_leads2-*.md` — внесено»; по имени целиком
+# следа не было у 44 пакетов из 86 и у 14 из 157, и настоящие непринятые тонули. Диапазон — приставка с
+# буквой и дефисом, две числовые границы через «…», «..» или «–» без пробелов, перечисление после запятой.
+# Ложный след хуже ложной находки (независимое чтение 18.11.2026), поэтому: строка партии должна сама
+# говорить о приёмке и не отрицать её; дата в приставке сравнивается с датой пакета; маска с папкой — только
+# папка входящих; открытый диапазон («01…») и тире с пробелами («mail-01 — 12 находок») не считаются.
+RANGE = re.compile(r"(?<![\w.-])(?P<prefix>[\w.]+(?:-[\w.]+)*-)(?P<a>\d{1,4})[a-z]?"
+                   r"(?:\s*(?:…|\.{2,3})\s*|–)(?:(?P=prefix))?(?P<b>\d{1,4})[a-z]?"
+                   r"(?P<tail>(?:\s*,\s*\d{1,4}[a-z]?(?:-[A-Za-z][\w-]*)?)*)")
+MASK = re.compile(r"(?<![\w*./-])(?P<dir>(?:[\w.-]+/)*)(?P<name>[\w.-]*\*[\w.*-]*)(?![\w*/-])")
+DATE_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}[_-]")
+# Приёмка — совершившееся: краткое причастие с границей слова («принят», «приняты», «внесено»), не
+# «принять» и не «принятие». План, вопрос и незакрытый флажок приёмкой не служат (вторая сессия
+# лаборатории 28.11.2026: «- [ ] принять `x-08…10`», «будет принят», «принят ли …?» давали след).
+ACCEPTED = re.compile(r"(?i)(?<![а-яё])(?:принят|внес[её]н|учт[её]н|разобран)[аоы]?(?![а-яё])|без дельты|"
+                      r"уже (?:есть|было|был)(?![а-яё])|\b(?:accepted|applied|ingested)\b")
+NOT_ACCEPTED = re.compile(r"(?i)(?<![а-яё])не\s+(?:принят|принима|внес|внёс|разобран|учт)|"
+                          r"\bnot\s+(?:accepted|applied|ingested)|ждёт|ждет|ожида|отложен|pending|"
+                          r"(?<![а-яё])(?:будет|будут|нужно|надо|осталось|предстоит)(?![а-яё])|\[ \]|\?")
+
+
+def batch_keys(corpus, inbox=""):
+    """(приставки-ключи из диапазонов, маски имён) из строк базы, которые говорят о приёмке.
+    Маска — имя с расширением `.md` без папки либо имя в папке входящих (`_inbox/2026-11-05_kassa-*`);
+    `shop-*`, `kb/*.md` и `drafts/2026-11-05_x-*.md` масками партии не служат."""
+    inbox = inbox.strip("/").rsplit("/", 1)[-1]
+    keys, masks = set(), set()
+    for line in corpus.splitlines():
+        ranged = "…" in line or ".." in line or "–" in line
+        if not (ranged or "*" in line) or not ACCEPTED.search(line) or NOT_ACCEPTED.search(line):
+            continue
+        if ranged:
+            for m in RANGE.finditer(line):
+                prefix, a, b = m.group("prefix"), m.group("a"), m.group("b")
+                if len(prefix) < 4 or not re.search(r"[A-Za-zА-Яа-яЁё]", prefix):
+                    continue
+                if not 0 <= int(b) - int(a) <= 300:
+                    continue
+                keys.update(prefix + str(n).zfill(len(a)) for n in range(int(a), int(b) + 1))
+                keys.update(prefix + item.strip() for item in m.group("tail").split(",") if item.strip())
+        if "*" in line:
+            for m in MASK.finditer(line):
+                name, folder = m.group("name"), m.group("dir").rstrip("/").rsplit("/", 1)[-1]
+                literal = name.split("*", 1)[0]
+                named = (not folder and name.endswith(".md")) or (bool(inbox) and folder == inbox)
+                if named and len(literal) >= 6 and re.search(r"[A-Za-zА-Яа-яЁё]", literal):
+                    masks.add(name if name.endswith((".md", "*")) else name + "*")
+    return keys, masks
+
+
+def batch_traced(names, keys, masks, filename):
+    """Пакет назван диапазоном (имя начинается с ключа, дальше не буква и не цифра) или маской файла.
+    Ключ с датой сравнивается с именем целиком; ключ без даты — с именем без даты."""
+    for name in names:
+        bare = DATE_PREFIX.sub("", name)
+        for key in keys:
+            candidate = name if DATE_PREFIX.match(key) else bare
+            if candidate == key or (candidate.startswith(key) and not candidate[len(key)].isalnum()):
+                return True
+    return any(fnmatch.fnmatchcase(filename, mask) for mask in masks)
+
+
 def inbound(root, files, today, grace):
     """Входящие без следа внесения.
 
@@ -239,19 +302,32 @@ def inbound(root, files, today, grace):
                 day = as_date(line[1:])
             elif line.strip() and day:
                 added[line.strip()] = day      # log идёт от новых к старым
-    keys_of = {}
+    keys_of, bare_count = {}, {}
+    for e in items:        # имя без даты — след, только если такой пакет в инбоксе один
+        name = DATE_PREFIX.sub("", os.path.splitext(os.path.basename(e["path"]))[0])
+        bare_count[name] = bare_count.get(name, 0) + 1
     for e in items:
         stem = os.path.splitext(os.path.basename(e["path"]))[0]
         # Короткий ключ («42») совпадает с чем угодно («1420 EUR»); след — только
         # отдельный токен длиной от 6 символов (ревью 7.3.0).
         keys_of[e["path"]] = [k for k in (e["message_id"], stem) if k and len(k) >= 6]
+        # 8.4.1: журнал приёмки называет файл и без даты в начале («`matt-99-final.md`»); короткое или
+        # однословное имя без даты следом не считается — «handoff» встретится где угодно.
+        bare = DATE_PREFIX.sub("", stem)
+        if bare != stem and len(bare) >= 10 and re.search(r"[-_\d]", bare) and bare_count.get(bare) == 1:
+            keys_of[e["path"]].append(bare)
     seen = set()
     for k in {k for ks in keys_of.values() for k in ks}:
         if k in corpus and re.search(r"(?<![\w-])" + re.escape(k) + r"(?![\w-])", corpus):
             seen.add(k)
-    open_items = []
+    range_keys, masks = batch_keys(corpus, where) if any(not set(ks) & seen for ks in keys_of.values()) else (set(), set())
+    open_items, by_batch = [], 0
     for e in items:
         e["traced"] = any(k in seen for k in keys_of[e["path"]])
+        if not e["traced"] and (range_keys or masks) and batch_traced(
+                keys_of[e["path"]], range_keys, masks, os.path.basename(e["path"])):
+            e["traced"] = e["batch"] = True
+            by_batch += 1
         if e["date"] is None:
             e["date"] = added.get(e["path"])
         e["age"] = (today - e["date"]).days if e["date"] else None
@@ -259,7 +335,7 @@ def inbound(root, files, today, grace):
             open_items.append(e)
     open_items.sort(key=lambda e: -(e["age"] or 0))
     return {"status": "DEBT" if open_items else "PASS", "inbox": where, "total": len(items),
-            "traced": sum(1 for e in items if e["traced"]), "open": open_items}
+            "traced": sum(1 for e in items if e["traced"]), "by_batch": by_batch, "open": open_items}
 
 
 # ---------------------------------------------------------------- работа
@@ -1020,6 +1096,9 @@ def summary_lines(d):
     elif i["status"] == "PASS":
         clean.append(f"входящие: у всех {i['total']} есть след внесения" if i["total"]
                      else "входящие: конвертов agent-message в инбоксе нет")
+    if i.get("by_batch"):
+        clean.append(f"входящие: у {i['by_batch']} след — запись партии диапазоном или маской; "
+                     "строка партии не доказывает, что внесён каждый пакет")
     w = d["work"]
     if w["status"] == "DEBT":
         parts = []

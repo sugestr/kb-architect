@@ -142,7 +142,7 @@ def t_620_thin_router_points_to_versioned_contract():
     out = Vyvod(router + roles + adopt + service + cost + capture + migration, 0)
     check("версионируемое ядро сохраняет обязательные правила и их маршруты",
           len(router.encode("utf-8")) <= 15_500  # growth guard, not a goal (owner 03.10); 8.0.0 = 13,724 B; 8.3.2 = 15,016 B, предел 15 500.
-          and 'version: "8.4.0"' in router
+          and 'version: "8.4.1"' in router
           and all(path in router for path in (
               "references/project-roles.md", "references/retrieval.md",
               "references/adopt-existing.md", "references/migration.md"))
@@ -193,7 +193,7 @@ def t_layer_cost_is_measured_from_the_single_router():
           p.returncode == 0
           and data.get("entry_bytes", 99_999) <= 15_500  # growth guard (owner 03.10); 8.0.0 entry = 13,724 B; 8.3.2 предел 15 500.
           and data.get("module_limit") is None
-          and data.get("baseline_version") == '8.4.0'
+          and data.get("baseline_version") == '8.4.1'
           and len(routes) >= 15
           and ordinary.get("extra_bytes") == 0
           and 0 < evidence.get("extra_bytes", 0) <= 2_500  # evidence_contract section = 2,093 B in 8.0.0.
@@ -1230,8 +1230,48 @@ def t_external_role_checkout_must_match_declared_pin():
                    check=True)
     out = run_skills(d)
     check("external role bytes совпадают с объявленным pin",
-          out.code == 1 and "HEAD does not match dependency pin" in out,
-          out, "a sibling checkout at a newer commit is not the pinned role")
+          out.code == 1 and "external canonical differs from dependency pin" in out
+          and "HEAD does not match" not in out,
+          out, "a role changed after the pin is not the pinned role")
+    # 8.4.1: коммит соседнего репозитория мимо навыка pin не нарушает (продукт на Odoo 11.11.2026:
+    # pin поднимали дважды за ночь без изменения навыка).
+    second = subprocess.run(["git", "-C", external, "rev-parse", "HEAD"],
+                            capture_output=True, text=True, check=True).stdout.strip()
+    with open(os.path.join(external, "transport.py"), "w", encoding="utf-8") as f:
+        f.write("# unrelated commit of a busy repository\n")
+    subprocess.run(["git", "-C", external, "add", "transport.py"], check=True)
+    subprocess.run(["git", "-C", external, "commit", "-qm", "unrelated"], check=True)
+    registry["skills"][0]["dependency"]["pin"] = second
+    with open(os.path.join(d, ".kb-skills.json"), "w", encoding="utf-8") as f:
+        json.dump(registry, f)
+    out = run_skills(d)
+    check("коммит мимо навыка не нарушает pin",
+          "dependency pin" not in out, out,
+          "only a change inside the skill path after the pin is a mismatch")
+    # Вторая сессия лаборатории 28.11.2026: имя не латиницей и символическая ссылка в навыке без
+    # правок не должны давать расхождение с pin при сверке байтов.
+    with open(os.path.join(external, "skills/shared-role/правила.md"), "w", encoding="utf-8") as f:
+        f.write("правила\n")
+    os.symlink("SKILL.md", os.path.join(external, "skills/shared-role/link.md"))
+    subprocess.run(["git", "-C", external, "add", "skills/shared-role"], check=True)
+    subprocess.run(["git", "-C", external, "commit", "-qm", "non-latin name and a link"], check=True)
+    registry["skills"][0]["dependency"]["pin"] = subprocess.run(
+        ["git", "-C", external, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    with open(os.path.join(d, ".kb-skills.json"), "w", encoding="utf-8") as f:
+        json.dump(registry, f)
+    out = run_skills(d)
+    check("имя не латиницей и ссылка в навыке — не расхождение с pin",
+          "dependency pin" not in out, out,
+          "ls-tree -z gives the name as is; a link is compared by its text")
+    # Независимое чтение 18.11.2026: флаг индекса прячет правку от diff и status — байты сверяются с pin.
+    subprocess.run(["git", "-C", external, "update-index", "--assume-unchanged",
+                    "skills/shared-role/SKILL.md"], check=True)
+    with open(os.path.join(external, "skills/shared-role/SKILL.md"), "a", encoding="utf-8") as f:
+        f.write("CHANGED METHOD\n")
+    out = run_skills(d)
+    check("правка навыка под флагом assume-unchanged — расхождение с pin",
+          out.code == 1 and "differs from dependency pin (skills/shared-role/SKILL.md)" in out, out,
+          "the bytes of the skill are compared with the pin tree, whatever the index flags say")
     shutil.rmtree(d, ignore_errors=True)
     shutil.rmtree(external, ignore_errors=True)
 
@@ -5497,7 +5537,7 @@ def t_640_has_one_current_version_and_a_640_project_floor():
         capture_output=True, text=True, timeout=30)
     out = Vyvod(p.stdout + p.stderr, p.returncode)
     check("current build keeps 7.2.0 as the minimum project level",
-          kb_paths.skill_version() == "8.4.0"
+          kb_paths.skill_version() == "8.4.1"
           and kb_paths.skill_contract_line() == "7.2.0"
           and kb_skills.current_contract_line() == kb_paths.skill_version()
           and p.returncode == 0 and "APPLICATION_RECEIPT_OK" in p.stdout

@@ -1473,6 +1473,16 @@ BROAD_GIT = re.compile(r"\bgit\b(?:\s+-C\s+\S+)?(?:\s+-c\s+\S+)*\s+(?:add\s+(?:-
                        r"|commit\s+(?:-a\b|--all\b|-am\b))")
 
 
+# Сужение `git add -A <пути>` до названных путей в 8.4.1 не вошло. Наблюдение было настоящим (проект
+# компании на сервере, 18.11.2026: `… git add -A knowledge NOW.md sources` отклонён дважды из-за чужого
+# файла в `_inbox/`), но три редакции разбора команды обходились (чтение другой моделью 18.11 и две
+# волны второй сессии лаборатории 28.11.2026: условный `cd`, конвейер, фон, блоки, `#` в слове, `|&`,
+# `chdir`), а четвёртая упёрлась в то, чего защита не знает наверняка, — каталог, в котором команда
+# выполнится (`cd` без прав, `workdir` у агента, `CDPATH`). Путь без каталога ничего не значит, поэтому
+# защита остаётся широкой, а отказ говорит, что делать: `-A` с путями не нужен — `git add <пути>`
+# записывает и изменения, и удаления под ними.
+
+
 def shared_checkout_guard(event, roots, sid):
     tool = event.get("tool_name") or ""
     if tool not in SHELL_TOOLS:
@@ -1486,7 +1496,10 @@ def shared_checkout_guard(event, roots, sid):
             continue
         started = iso_time(state.get("started_at") or state.get("armed_at"))
         try:
-            out = subprocess.run(["git", "-C", root, "status", "--porcelain", "--untracked-files=all"],
+            # core.quotepath=off: имя с кириллицей иначе приходит восьмеричными кодами, файл «не
+            # находится» и чужим не считается — защита молчала бы ровно о таких файлах (8.4.1).
+            out = subprocess.run(["git", "-C", root, "-c", "core.quotepath=off", "status", "--porcelain",
+                                  "--untracked-files=all"],
                                  capture_output=True, text=True, timeout=15).stdout
         except Exception:
             return None
@@ -1505,7 +1518,8 @@ def shared_checkout_guard(event, roots, sid):
             return deny(f"ОБЩИЙ CHECKOUT ({os.path.basename(root)}): команда захватит правки, сделанные до "
                         f"начала этой сессии и не закоммиченные — {len(foreign)}: {shown}. Добавь только свои "
                         "пути явно (git add <пути>; git commit без -a); чужое оставь автору "
-                        "(references/collaboration.md).")
+                        "(references/collaboration.md). Ключ `-A` с путями не нужен и тоже отклоняется: "
+                        "`git add <пути>` записывает и изменения, и удаления под названными путями.")
     return None
 
 

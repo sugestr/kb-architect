@@ -254,6 +254,11 @@ def _match(value, svoi):
                                 for s in svoi)
 
 
+ROLE_WORDS = frozenset("""оператор писатель сборщик сверщик стратег аналитик супервизор сессия агент роль
+    следующая следующий следующей operator writer collector strategist analyst supervisor session agent role
+    next""".split())
+
+
 def nash(znachenie, imena):
     """Адресат совпал с проектом целиком или частью до пояснения роли.
 
@@ -266,7 +271,17 @@ def nash(znachenie, imena):
     if not z:
         return False
     head = re.split(r" (?:/|\(|—|–) ?", z, maxsplit=1)[0]
-    return _match(z, svoi) or _match(identity(head), svoi)
+    if _match(z, svoi) or _match(identity(head), svoi):
+        return True
+    # 8.4.1 (проект компании, обзор 18.11.2026): «оператор-писатель shop» — роль впереди имени;
+    # 11 внутренних пакетов сборщика из 12 считались исходящим в собственном инбоксе. Своим адрес
+    # становится, только когда имя проекта — последнее слово, а перед ним одни слова роли: «other shop»,
+    # «копия для shop» и `shop-archive` остаются чужими (независимое чтение 18.11.2026). Иная роль —
+    # форма «shop (роль)» или объявленный алиас.
+    words = head.split()
+    if len(words) < 2 or not _match(identity(words[-1]), svoi):
+        return False
+    return all(part in ROLE_WORDS for w in words[:-1] for part in w.strip(",:;").split("-") if part)
 
 
 def inbox_dir(root):
@@ -484,9 +499,16 @@ def touches_area(v, area):
     return any(p == area or p.startswith(area + "/") for p in paths)
 
 
+# 8.4.1 (продукт на Odoo 11.11.2026): `[Имя](tg://user?id=…)` считалась битой локальной ссылкой.
+# Адрес со схемой `имя://` — не путь; схемы без `//` перечислены, потому что `file.md:21` и
+# `C:/…` — пути, и общий шаблон «слово, двоеточие» их бы съел.
+URI_SCHEME = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]*://|(?:mailto|tel|data|tg|whatsapp|sms|viber|skype|"
+                        r"callto|facetime|geo|magnet):)", re.IGNORECASE)
+
+
 def is_internal(target):
     t = target.strip()
-    if not t or t.startswith(("#", "http://", "https://", "mailto:", "tel:", "data:")):
+    if not t or t.startswith("#") or URI_SCHEME.match(t):
         return False
     if t.startswith("<") or "<" in t:   # плейсхолдер шаблона
         return False

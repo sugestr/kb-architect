@@ -6160,5 +6160,269 @@ class Release840Tests(unittest.TestCase):
         self.assertTrue(any("has not accepted this SKILL.md" in e for e in errors), errors)
 
 
+class Release841Tests(unittest.TestCase):
+    """8.4.1 (18.11.2026): исправления с наблюдённой потерей — отчёты 06–17.11, обзор проектов компаний
+    и замер журналов сессий на сервере. По тесту на пункт решения о выпуске."""
+
+    setUp = RedesignTests.setUp
+    run_tool = RedesignTests.run_tool
+    git = RedesignTests.git
+    init_git = RedesignTests.init_git
+    save = RedesignTests.save
+    commit_at = KnowledgeDebts2609Tests.commit_at
+    debts = KnowledgeDebts2609Tests.debts
+    TODAY = KnowledgeDebts2609Tests.TODAY
+    project = ExecutableEntry0110Tests.project
+    env = ExecutableEntry0110Tests.env
+    hook = ExecutableEntry0110Tests.hook
+    start = ExecutableEntry0110Tests.start
+    tool = ExecutableEntry0110Tests.tool
+    marks = ExecutableEntry0110Tests.marks
+    confirm = ExecutableEntry0110Tests.confirm
+    bundle_of = ExecutableEntry0110Tests.bundle_of
+    stamp = staticmethod(CloseSession0510Tests.stamp)
+    transcript = CloseSession0510Tests.transcript
+    user = CloseSession0510Tests.user
+    call = CloseSession0510Tests.call
+    say = CloseSession0510Tests.say
+    close_run = CloseSession0510Tests.close_run
+
+    def rules(self):
+        self.save("CLAUDE.md", "# Rules\nkb_standard_version: 7.2.0\nвход: NOW.md\nканал правок: CORRECTIONS.md\n")
+        self.save("NOW.md", f"Обновлено: {__import__('datetime').date.today().isoformat()}\n")
+
+    def result(self, name, minutes, text, error=True):
+        return {"type": "user", "timestamp": self.stamp(minutes - 0.1),
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"t{minutes}{name}",
+                                                         "is_error": error, "content": text}]}}
+
+    # 1. маска «закрой сессию» — снята владельцем 28.11.2026 до выпуска («я думаю, это лишнее»)
+
+    # 2. pin навыка — test_kb.py → t_external_role_checkout_must_match_declared_pin
+
+    # 3. адреса со схемой — не локальные ссылки
+    def test_03_uri_schemes_are_not_local_links(self):
+        self.rules()
+        self.save("kb/people.md", "# Люди\n[Мая](tg://user?id=5034201374), [заметка](obsidian://open?vault=x), "
+                  "[бот](tg:resolve?domain=x), [схема](x://abc), [нет](missing.md)\n")
+        out = self.run_tool("kb_check.py").stdout
+        self.assertIn("БИТЫЕ ССЫЛКИ — 1", out)
+        self.assertIn("missing.md", out)
+        self.assertNotIn("tg://", out)
+        self.assertNotIn("obsidian", out)
+        self.assertNotIn("tg:resolve", out)
+
+    # 4. подъём номера меняет только номер
+    def test_04_bump_changes_only_the_number(self):
+        import kb_apply
+        for line, want in (("`kb_standard_version: 8.3.1`", "`kb_standard_version: 8.4.0`"),
+                           ("kb_standard_version: 8.3.1 (принято 27.10)", "kb_standard_version: 8.4.0 (принято 27.10)"),
+                           ("- kb_standard_version: `8.3.1`", "- kb_standard_version: `8.4.0`"),
+                           ("kb_standard_version: 8.3.1", "kb_standard_version: 8.4.0")):
+            root = self.base / f"bump-{abs(hash(line))}"
+            root.mkdir()
+            self.save("CLAUDE.md", f"# Правила\n\n{line}\n\nдальше `код` и текст\n", root)
+            self.save("KB_RELEASE_APPLICATION.json", {"schema": 3, "application": {"to_version": "8.3.1"}}, root)
+            self.init_git(root)
+            self.git("add", "-A", root=root)
+            self.git("commit", "-qm", "init", root=root)
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                code = kb_apply.bump(str(root), "8.3.1", "8.4.0")
+            self.assertEqual(code, 0, f"{line!r}: {printed.getvalue()}")
+            after = (root / "CLAUDE.md").read_text(encoding="utf-8")
+            self.assertIn(f"\n{want}\n", after, line)
+            self.assertIn("дальше `код` и текст", after)
+
+    # 5. отметка закрытия и дата на соседних строках
+    def test_05_a_closure_mark_split_from_its_date_by_a_line_wrap_closes_the_entry(self):
+        self.rules()
+        self.save("CORRECTIONS.md", "# Правки\n\n## Закрыто\n\n"
+                  "- 2026-10-27 · знание · NOW.md ссылался на решение, которого нет — ✔ закрыто\n"
+                  "  2026-10-27: три упоминания исправлены.\n"
+                  "- 2026-10-27 · система · вход собирался руками — ✔ закрыто 2026-10-27, внесено в NOW.md.\n")
+        out = self.run_tool("kb_due.py").stdout
+        self.assertNotIn("неразобранных записей про сам вход", out)
+        self.assertIn("записей про вход, ждущих применения, нет", out)
+        self.save("CORRECTIONS.md", "# Правки\n\n## Открыто\n\n"
+                  "- 2026-10-27 · знание · NOW.md называет срок, пример: ✔ закрыто\n  без даты и адреса.\n"
+                  "- 2026-10-27 · система · вход собирался руками — ✔ закрыто 2026-10-27, внесено в NOW.md.\n")
+        self.assertIn("неразобранных записей про сам вход: 1", self.run_tool("kb_due.py").stdout,
+                      "a bare mark without a date or an address still does not close")
+        self.assertEqual(kb_due.correction_status("- NOW.md: пример «✔ закрыто\n  2026-11-01» пока не применён"),
+                         "unknown", "a mark inside an opening quote is an example, not a status")
+
+    # 6. строка прогона после исторической «прогона не было»
+    def test_06_a_run_row_after_the_never_run_row_is_the_last_run(self):
+        import datetime as _dt
+        self.rules()
+        day = (_dt.date.today() - _dt.timedelta(days=3)).isoformat()
+        head = ("# Вопросы\n\n| 1 | Что решили? | ответ |\n\n## Журнал прогонов\n\n"
+                "| Дата и run id | Полезные ответы |\n|---|---|\n| 2026-10-27 — прогона не было | — |\n")
+        self.save("QUESTIONS.md", head)
+        self.assertIn("файл прямо говорит, что прогонов не было", self.run_tool("kb_due.py").stdout)
+        self.save("QUESTIONS.md", head + f"| {day} · экзамен, снимок abc1234 | 3 из 5 |\n")
+        out = self.run_tool("kb_due.py").stdout
+        self.assertNotIn("прогонов не было", out)
+        self.assertIn("последний прогон 3 дн. назад", out)
+        self.save("QUESTIONS.md", head + f"| {day} | запланирован первый прогон, не выполнен |\n")
+        self.assertIn("файл прямо говорит, что прогонов не было", self.run_tool("kb_due.py").stdout,
+                      "a planned run that did not happen is not a run")
+        self.save("QUESTIONS.md", head + f"\nКлюч обновлён {day}, прогонов ещё не было.\n")
+        self.assertIn("файл прямо говорит, что прогонов не было", self.run_tool("kb_due.py").stdout,
+                      "a date next to the statement is not a run")
+
+    # 7. приёмка партии диапазоном или маской — след
+    def test_07_batch_acceptance_by_range_or_mask_is_a_trace(self):
+        self.init_git()
+        self.save("CLAUDE.md", "# Rules\nвход: NOW.md\n")
+        self.save("NOW.md", "Обновлено: 2026-09-26\n")
+        for n in ("01", "02", "03", "04", "99"):
+            self.save(f"_inbox/2026-09-10_pack-{n}-topic.md", "---\ntype: agent-message\n"
+                      f"message_id: collector-pack-2026-09-10-{n}-topic\ncreated_at: 2026-09-10T10:00:00Z\n"
+                      "from_project: project (сборщик)\nto_project: project (оператор)\n---\nfact\n")
+        for n in ("01", "02"):
+            self.save(f"_inbox/2026-09-11_leads2-{n}-x.md", "---\ntype: agent-message\n"
+                      f"message_id: leads-{n}-2026-09-11\ncreated_at: 2026-09-11T10:00:00Z\n"
+                      "from_project: project (сборщик)\nto_project: project (оператор)\n---\nfact\n")
+        self.save("_inbox/2026-09-12_mail-02-content.md", "---\ntype: agent-message\nmessage_id: mail-02-content\n"
+                  "created_at: 2026-09-12T10:00:00Z\nfrom_project: project (сборщик)\n"
+                  "to_project: project (оператор)\n---\nfact\n")
+        for name, mid in (("2026-09-13_kassa-recon-02-bank", "recon-bank-2026-09-13"),
+                          ("2026-09-13_matt-99-final", "matt-final-20260913"),
+                          ("2026-09-13_handoff", "handoff-20260913")):
+            self.save(f"_inbox/{name}.md", f"---\ntype: agent-message\nmessage_id: {mid}\n"
+                      "created_at: 2026-09-13T10:00:00Z\nfrom_project: project (сборщик)\n"
+                      "to_project: project (оператор)\n---\nfact\n")
+        self.save("knowledge/intake-journal.md", "# Журнал приёмки\n\n"
+                  "| `collector-pack-2026-09-10-01…03, 99` | 2026-09-12 | внесено: finance § Счета |\n"
+                  "| `_inbox/2026-09-11_leads2-*.md` | 2026-09-12 | внесено: open-matters |\n"
+                  "| `kassa-2026-09-13-01…08` (`_inbox/2026-09-13_kassa-recon-*`) | 2026-09-13 | внесено |\n"
+                  "| `_inbox/2026-09-13_matt-00-inventory.md`, `matt-99-final.md` | принят 13.09 |\n"
+                  "Принят mail-01 — 12 находок; все `_inbox/*.md` просмотрены; алиасы `project-*`, `drafts/2026-09-13_*`; "
+                  "handoff ждёт.\n")
+        self.commit_at("2026-09-13", ".")
+        inbound = self.debts()["inbound"]
+        self.assertEqual(sorted(os.path.basename(e["path"]) for e in inbound["open"]),
+                         ["2026-09-10_pack-04-topic.md", "2026-09-12_mail-02-content.md", "2026-09-13_handoff.md"],
+                         "the range ends at 03; a dash with spaces, a bare mask, a mask of another folder and a "
+                         "one-word name are not a trace")
+        self.assertEqual(inbound["by_batch"], 7)
+        self.assertIn("след — запись партии диапазоном или маской", self.run_tool("kb_debts.py").stdout)
+        # независимое чтение 18.11: след не переходит на другую дату, другую папку, отказ, план и двойника
+        for name, mid in (("2026-09-20_wave-02-topic", "wave-b-02"), ("2026-09-21_bulk-02-topic", "bulk-b-02"),
+                          ("2026-09-22_deny-02-topic", "deny-b-02"), ("2026-09-23_plan-02-topic", "plan-b-02"),
+                          ("2026-09-24_twin-77-report", "twin-a-77"), ("2026-09-25_twin-77-report", "twin-b-77")):
+            self.save(f"_inbox/{name}.md", f"---\ntype: agent-message\nmessage_id: {mid}\n"
+                      "created_at: 2026-09-13T10:00:00Z\nfrom_project: project (сборщик)\n"
+                      "to_project: project (оператор)\n---\nfact\n")
+        self.save("knowledge/intake-journal.md", "# Журнал приёмки\n\n"
+                  "| `2026-09-01_wave-01…03` | принят 01.09 |\n"
+                  "| `drafts/2026-09-21_bulk-*.md` | принят |\n"
+                  "| `_inbox/2026-09-22_deny-*.md` | не приняты, дубли |\n"
+                  "| `plan-b-01…03` | ждёт оператора, будет принят позже |\n"
+                  "| `twin-77-report.md` | принят |\n")
+        self.commit_at("2026-09-25", ".")
+        still = sorted(os.path.basename(e["path"]) for e in self.debts()["inbound"]["open"])
+        for name in ("2026-09-20_wave-02-topic.md", "2026-09-21_bulk-02-topic.md", "2026-09-22_deny-02-topic.md",
+                     "2026-09-23_plan-02-topic.md", "2026-09-24_twin-77-report.md"):
+            self.assertIn(name, still)
+        # вторая сессия лаборатории 28.11: план, будущее время и вопрос приёмкой не служат
+        import kb_debts
+        for line in ("- [ ] принять `pack-08…10`", "пакет `pack-08…10` будет принят после сверки",
+                     "вопрос владельцу: принят ли `pack-08…10`?", "нужно принять `_inbox/2026-09-10_pack-*.md`",
+                     "принятие `pack-08…10` отложено"):
+            self.assertEqual(kb_debts.batch_keys(line, "_inbox"), (set(), set()), line)
+        self.assertTrue(kb_debts.batch_keys("| `pack-08…10` | приняты 12.09 |", "_inbox")[0])
+
+    # 8. «роль впереди проекта» — адрес самого проекта
+    def test_08_a_role_first_address_is_the_project_itself(self):
+        self.rules()
+        self.save("_inbox/a.md", "---\ntype: agent-message\nmessage_id: kassa-recon-000001\n"
+                  "from_project: project (сборщик kassa)\nto_project: оператор-писатель project\n"
+                  "delivery_state: delivered\n---\nfact\n")
+        self.assertNotIn("ИСХОДЯЩЕЕ В СОБСТВЕННОМ ИНБОКСЕ", self.run_tool("kb_check.py").stdout)
+        self.save("_inbox/b.md", "---\ntype: agent-message\nmessage_id: report-000002\n"
+                  "from_project: project (оператор)\nto_project: neighbour (копия для project)\n"
+                  "delivery_state: delivered\n---\nfact\n")
+        self.save("_inbox/c.md", "---\ntype: agent-message\nmessage_id: report-000003\n"
+                  "from_project: project\nto_project: other project\ndelivery_state: delivered\n---\nfact\n")
+        out = self.run_tool("kb_check.py").stdout
+        self.assertIn("ИСХОДЯЩЕЕ В СОБСТВЕННОМ ИНБОКСЕ — 2", out)
+        self.assertIn("_inbox/b.md", out)
+        self.assertIn("_inbox/c.md", out, "only role words may stand before the project name")
+
+    # 9. защита общего checkout: чужой файл с не-ASCII именем виден; сужение по путям не вошло
+    def test_09_a_foreign_file_with_a_non_ascii_name_is_seen_and_the_refusal_says_what_to_do(self):
+        self.project()
+        self.git("add", "-A")
+        self.git("commit", "-qm", "fixture")
+        foreign = self.root / "kb" / "чужая заметка.md"       # git отдал бы имя восьмеричными кодами в кавычках
+        foreign.write_text("чужое\n", encoding="utf-8")
+        old = time.time() - 3600
+        os.utime(foreign, (old, old))
+        first = self.bundle_of(self.start()["hookSpecificOutput"]["additionalContext"])
+        self.confirm("-".join(self.marks(first)), "--session", "s1", "--bundle", first)
+        got = self.hook({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "git add -A"}})
+        out = got["hookSpecificOutput"]
+        self.assertEqual(out["permissionDecision"], "deny", "a foreign file with a non-ASCII name is still foreign")
+        self.assertIn("чужая заметка.md", out["permissionDecisionReason"])
+        self.assertIn("`git add <пути>` записывает и изменения, и удаления", out["permissionDecisionReason"])
+        # Сужение до названных путей в 8.4.1 не вошло: три редакции разбора команды обходились, а каталог
+        # выполнения защита наверняка не знает. Команда с путями отклоняется, как в 8.4.0.
+        for cmd in ("git add -A docs NOW.md", "cd docs && git add -A .", "true || cd docs; git add -A .",
+                    "git add -A a#b docs", "git commit -am wip", "git add ."):
+            self.assertEqual(self.tool("Bash", command=cmd), "deny", cmd)
+        self.assertEqual(self.tool("Bash", command="git add docs NOW.md"), "allow", "explicit paths without -A")
+
+    # 10. кандидаты журнала эксплуатации
+    def test_10_session_events_become_journal_candidates(self):
+        self.save("CLAUDE.md", "# Rules\nkb_standard_version: 7.2.0\n")
+        rows = [self.user("Собери почту", 60),
+                self.call("Bash", 59, command="python3 collect.py --box staff"),
+                self.result("Bash", 59, "Exit code 137 Killed"),
+                self.call("Bash", 58, command="python3 collect.py --box staff"),
+                self.result("Bash", 58, "Exit code 137 Killed"),
+                self.call("Bash", 57, command="git add -A"),
+                self.result("Bash", 57, "PreToolUse:Bash hook error: ОБЩИЙ CHECKOUT (project): команда захватит "
+                                        "правки, сделанные до начала этой сессии"),
+                self.call("Bash", 56, command="ls"),
+                self.result("Bash", 56, "NOW.md", error=False),
+                self.call("Bash", 51, command="grep -n needle haystack.txt"),
+                self.result("Bash", 51, "Exit code 1"),
+                self.call("Bash", 50, command="grep -n CHECKOUT kb_start.py"),
+                self.result("Bash", 50, 'return deny(f"ОБЩИЙ CHECKOUT ({name}): команда захватит правки")', error=False),
+                {"type": "user", "isCompactSummary": True, "timestamp": self.stamp(55),
+                 "message": {"role": "user", "content": "This session is being continued"}},
+                self.say("Ящик не трогаю, записала запрет в решения", 54),
+                self.user("Нет, не так: ящик используй полноценно, я просил не напоминать об отзыве", 53),
+                self.user("Дальше", 52)]
+        out, files = self.close_run(self.transcript(rows))
+        journal = files["journal.md"]
+        self.assertIn("# Кандидаты в журнал эксплуатации — 4", journal)
+        self.assertIn("## Ошибки инструментов — 2, групп 1", journal)
+        self.assertIn("×2 · Bash · python3 collect.py --box staff → Exit code 137 Killed", journal)
+        self.assertIn("## Отказы защит и hook'ов — 1", journal)
+        self.assertIn("Одиночные ненулевые коды завершения: 1", journal)
+        self.assertNotIn("needle", journal, "a lone non-zero exit code is counted, not listed")
+        self.assertNotIn("grep -n CHECKOUT", journal, "reading the guard's code is not a refusal")
+        self.assertIn("## Сжатий контекста — 1", journal)
+        self.assertIn("похожие на поправку, — 1", journal)
+        self.assertIn("ящик используй полноценно", journal)
+        self.assertNotIn("· ls", journal, "a successful call is not a candidate")
+        self.assertIn("кандидаты журнала эксплуатации: 4 (journal.md: ошибки инструментов 4, сжатий 1)", out)
+        import kb_session
+        for form, code in (("Process exited with code 137\nKilled", 137), ('{"exit_code": 137, "output": "Killed"}', 137),
+                           ({"metadata": {"exit_code": 1}, "output": "x"}, 1), ("в файле написано Exit code 3", None),
+                           ('{"metadata": {"exit_code": 0}, "output": "ok"}', 0)):
+            self.assertEqual(kb_session.codex_exit(form)[0], code, form)
+        s = kb_session.Session(str(self.root))
+        for n in (1, 2):
+            s.note_tool(self.stamp(5), n, "Bash", {"command": f"grep -q needle report{n}.txt"}, str(n))
+            s.add_result(str(n), "Exit code 1", True)
+        text = "\n".join(kb_session.journal_lines(s, None)[0])
+        self.assertIn("Одиночные ненулевые коды завершения: 2", text)
+        self.assertNotIn("×2", text, "two different searches without a match are not one repeated error")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

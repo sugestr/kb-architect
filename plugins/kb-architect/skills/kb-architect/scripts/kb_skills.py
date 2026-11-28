@@ -245,10 +245,10 @@ def check_external(path: Path, dependency: object,
     if pinned.returncode:
         errors.append(f"{name}: dependency pin is unavailable locally")
         return
-    head = git(repo, "rev-parse", "HEAD")
-    if head.returncode or head.stdout.strip() != pinned.stdout.strip():
-        errors.append(f"{name}: external checkout HEAD does not match dependency pin")
-        return
+    # 8.4.1 (продукт на Odoo 11.11.2026): HEAD всего соседнего репозитория с pin не сверяется — живой
+    # репозиторий получает десятки коммитов в день мимо навыка, и pin поднимали дважды за ночь без
+    # изменения навыка. Доказательство ниже уже полное: навык отслеживается, его поддерево равно pin
+    # (`git diff pin -- путь`), локальной дельты нет.
     try:
         relative = path.relative_to(repo).as_posix()
     except ValueError:
@@ -258,6 +258,31 @@ def check_external(path: Path, dependency: object,
         errors.append(f"{name}: external SKILL.md is not tracked at dependency pin")
     if git(repo, "diff", "--quiet", pin, "--", relative).returncode:
         errors.append(f"{name}: external canonical differs from dependency pin")
+    else:
+        # Флаги индекса `assume-unchanged` и `skip-worktree` прячут правку и от diff, и от status
+        # (независимое чтение 18.11.2026): байты файлов сверяются с деревом pin напрямую.
+        # `-z`: имя не латиницей приходит как есть, без кавычек и восьмеричных кодов; у символической
+        # ссылки (режим 120000) blob — её текст, а не файл, на который она указывает (вторая сессия
+        # лаборатории 28.11.2026: оба случая давали ложное расхождение на навыке без единой правки).
+        tree = git(repo, "ls-tree", "-r", "-z", pin, "--", relative)
+        for line in tree.stdout.split("\0") if not tree.returncode else []:
+            meta, _, rel_file = line.partition("\t")
+            parts = meta.split()
+            if len(parts) != 3 or parts[1] != "blob":
+                continue
+            if parts[0] == "120000":
+                try:
+                    target = os.readlink(repo / rel_file)
+                except OSError:
+                    target = None
+                actual = None if target is None else subprocess.run(
+                    ["git", "-C", str(repo), "hash-object", "--stdin"], input=target,
+                    capture_output=True, text=True)
+            else:
+                actual = git(repo, "hash-object", "--", rel_file)
+            if actual is None or actual.returncode or actual.stdout.strip() != parts[2]:
+                errors.append(f"{name}: external canonical differs from dependency pin ({rel_file})")
+                break
     status = git(repo, "status", "--porcelain", "--untracked-files=all", "--", relative)
     if status.returncode or status.stdout.strip():
         errors.append(f"{name}: external canonical has local or untracked delta")

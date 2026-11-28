@@ -522,6 +522,20 @@ def patch_actions(proj, target):
     return acts
 
 
+def bump_line(m, proj, target):
+    """Строка версии с новым номером: меняется только первый номер, остальное — байт в байт.
+
+    8.4.1 (архив переписки 17.11.2026 и проба лаборатории): замена всего хвоста строки теряла
+    закрывающую обратную кавычку (`kb_standard_version: 8.3.1`) и пояснение после номера, а номер
+    в кавычках (kb_standard_version: `8.3.1`) не находился вовсе, хотя читался."""
+    number = re.search(r"\d+(?:\.\d+)+", m.group(1))
+    if not number or number.group(0) != proj:
+        return m.group(0)
+    start = m.start(1) - m.start(0) + number.start()
+    line = m.group(0)
+    return line[:start] + target + line[start + len(proj):]
+
+
 def bump(root, proj, target):
     """Поднять номер проекта до выпуска: маркер в правилах и to_version квитанции, без коммита."""
     path = os.path.join(root, APPLICATION_RECEIPT)
@@ -541,8 +555,7 @@ def bump(root, proj, target):
         if real in changed:
             continue
         text = kb_paths.read(rules)
-        new, n = VERSION_MARKER.subn(lambda m: m.group(0).replace(m.group(1).strip(), target, 1)
-                                     if m.group(1).strip().startswith(proj) else m.group(0), text)
+        new, n = VERSION_MARKER.subn(lambda m: bump_line(m, proj, target), text)
         if n and new != text:
             with open(real, "w", encoding="utf-8") as f:
                 f.write(new)

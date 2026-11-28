@@ -59,7 +59,7 @@ CLOSURE_MARK = re.compile(r"✔\s*(?:закрыт\w*|closed|решено|учт�
 # с адресом внесения — так и требует шаблон; «пример: ✔ закрыто» не закрывает.
 # Отметка с датой закрывает при любом продолжении: этот же скрипт советует «✔ закрыто <дата>
 # в той же записи», а «✔ закрыто 2026-09-26 как неактуальное: …» не узнавал (проект магазина, 12.10).
-TAIL_CLOSURE = re.compile(r"(?<![`>])✔\s*(?:закрыт\w*|closed)\b(?:[^\n`]*?"
+TAIL_CLOSURE = re.compile(r"(?<![`>«\"'“])✔\s*(?:закрыт\w*|closed)\b(?:[^\n`]*?"
                           r"(?:\bвнес[её]?\w*\s+в\b|\bотклон\w*|\brejected\b|\bmerged into\b)"
                           r"|[ \t*_]+(?:\d{4}-\d{2}-\d{2}|\d{1,2}[./]\d{1,2}(?:[./]\d{2,4})?)\b)",
                           re.I)
@@ -79,6 +79,7 @@ def correction_status(text):
     """Read explicit status, never a word inside a description or quotation."""
     status = "unknown"
     fenced = False
+    prose = []
     for line in text.splitlines():
         value = mark_value(line)
         if value.startswith("```"):
@@ -93,6 +94,12 @@ def correction_status(text):
             status = "open"
         elif re.match(r"(?:status|статус):\s*(?:closed|resolved|закрыт\w*|применено)\b", value, re.I):
             status = "closed"
+        if not fenced and not value.startswith((">", "`")):
+            prose.append(value)
+    # 8.4.1 (лаборатория 06.11.2026): «… — ✔ закрыто⏎ 2026-10-27: …» — отметка и дата на соседних
+    # строках одной записи; построчно запись оставалась «не закрыта» девять дней.
+    if status == "unknown" and TAIL_CLOSURE.search(" ".join(prose)):
+        status = "closed"
     return status
 
 
@@ -500,6 +507,13 @@ def main():
     NEVER_RUN = re.compile(r"прогон\w*\s+(?:ещё\s+|еще\s+)?не\s+(?:было|провод|дела|запуска)|"
                            r"ни\s+разу\s+не\s+прогон|прогон(?:ов|а)?\s+нет|not\s+run\s+yet",
                            re.IGNORECASE)
+    RUN_ROW = re.compile(r"^\s*(?:\|\s*|[-*]\s+)?(?:\*\*)?\d{1,4}[-./]\d{1,2}[-./]\d{1,4}")
+    # Строка прогона называет результат; план, перенос и «не выполнен» прогоном не считаются
+    # (независимое чтение 18.11.2026).
+    RUN_DONE = re.compile(r"(?i)\d+\s*(?:из|/|of)\s*\d+|\b(?:PASS|FAIL|PARTIAL|OK)\b|верн|частичн|ошиб|"
+                          r"экзамен|exam|run id|прогон")
+    RUN_NOT_DONE = re.compile(r"(?i)запланир|планиру|не\s+выполн|не\s+состоял|не\s+провод|отмен[её]н|перенес[её]н|"
+                              r"\b(?:planned|pending|cancel\w*|skipped|postponed)\b")
     questions = kb_paths.locate(root, "questions")
     # Дата прогона берётся из журнала прогонов, а не откуда попало в файле.
     # Контрпример: заголовок колонки «Верный ответ (на 2026-08-02)» —
@@ -512,7 +526,17 @@ def main():
         q_text = run_log if run_log is not None else None
     else:
         q_text = None
-    if questions.found and NEVER_RUN.search(q_text if q_text is not None else questions.text()):
+    never = bool(questions.found and NEVER_RUN.search(q_text if q_text is not None else questions.text()))
+    if never and q_text is not None:
+        # 8.4.1 (лаборатория 06.11.2026): строка «дата — прогона не было» остаётся в журнале историей,
+        # и после первого прогона находка горела дальше. Строка прогона — строка журнала, которая
+        # начинается с даты и сама не говорит «не было»; дата где-то рядом прогоном не считается.
+        ran = [ln for ln in q_text.splitlines()
+               if not NEVER_RUN.search(ln) and RUN_ROW.match(ln) and RUN_DONE.search(ln)
+               and not RUN_NOT_DONE.search(ln) and dates_in(ln, past_only=True, today=today)]
+        if ran:
+            never, q_text = False, "\n".join(ran)
+    if never:
         due.append(f"контрольные вопросы ({questions.where(root)}): файл прямо говорит, "
                    f"что прогонов не было — база приёмочной проверки не проходила")
     elif questions.found:

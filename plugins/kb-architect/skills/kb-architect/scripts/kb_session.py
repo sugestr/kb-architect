@@ -16,6 +16,8 @@ Codex — ~/.codex/sessions/**/rollout-*-<поток>.jsonl (сессию бер
   writes.md     файлы проекта, записанные в сессии, — в корнях знания и вне их;
   questions.md  вопросы агента владельцу — проверить, получен ли ответ;
   current.md    строки, снятые с current коммитами этой сессии;
+  journal.md    кандидаты в журнал эксплуатации: ошибки инструментов группами, отказы защит,
+                сжатия, реплики владельца, похожие на поправку (8.4.1);
   parts/        хронология слов владельца и агента частями.
 
 Значения, похожие на пароли, токены и ключи, маскируются до записи на диск, но не все:
@@ -279,6 +281,7 @@ class Session:
         self.compactions = self.images = self.browser = 0
         self.first = self.last = None
         self._seen = {}
+        self.tools, self.errors = {}, []
 
     def inside(self, path):
         path = os.path.realpath(path)
@@ -314,7 +317,16 @@ class Session:
         elif raw and str(raw).startswith("This session is being continued"):
             self.compactions += 1
 
+    def note_tool(self, ts, n, name, inp, ident):
+        """Каждый вызов инструмента — для кандидатов журнала эксплуатации (8.4.1)."""
+        if ident:
+            cmd = kb_start.command_of(inp) if name in kb_start.SHELL_TOOLS else ""
+            self.tools[ident] = {"t": ts, "line": n, "tool": name or "?",
+                                 "brief": short((cmd or "").strip().splitlines()[0] if cmd and cmd.strip() else "", 110)}
+
     def add_call(self, ts, n, name, inp, ident=None, cwd=None, via=""):
+        if not via:
+            self.note_tool(ts, n, name, inp, ident)
         if name == "exec" and isinstance(inp, dict) and isinstance(inp.get("cmd") or inp.get("code"), str) \
                 and CODE_CALL.search(inp.get("cmd") or inp.get("code")):
             for inner, inner_inp in code_calls(inp.get("cmd") or inp.get("code")):
@@ -326,9 +338,13 @@ class Session:
             if ident:
                 self.calls.setdefault(ident, []).append(item)
 
-    def add_result(self, ident, text):
+    def add_result(self, ident, text, error=False):
         for item in self.calls.get(ident, []):
             item["result"] = " ".join(str(text or "").split())[:240]
+        flat = " ".join(str(text or "").split())
+        # Только отказ или ошибка самого вызова: текст защиты в выводе чтения кода отказом не считается.
+        if error and ident in self.tools:
+            self.errors.append(dict(self.tools[ident], text=flat[:400]))
 
     def write(self, path, cwd=None):
         path = os.path.expanduser(str(path).strip("\"'"))
@@ -540,7 +556,8 @@ def parse_claude(path, s, subagent=False):
             if isinstance(content, list):
                 for b in content:
                     if isinstance(b, dict) and b.get("type") == "tool_result":
-                        s.add_result(b.get("tool_use_id"), " ".join(text_of(b.get("content"))))
+                        s.add_result(b.get("tool_use_id"), " ".join(text_of(b.get("content"))),
+                                     error=bool(b.get("is_error")))
             for text in text_of(content):
                 s.add_owner(ts, n, "реплика", text)
         elif t == "queue-operation" and r.get("operation") == "enqueue" and r.get("content") and not subagent:
@@ -558,6 +575,31 @@ def parse_claude(path, s, subagent=False):
                     s.agent.append({"t": ts, "line": n, "text": b["text"]})
                 elif b.get("type") == "tool_use":
                     s.add_call(ts, n, b.get("name") or "", b.get("input"), b.get("id"), r.get("cwd"), via)
+
+
+CODEX_EXIT = re.compile(r"(?m)^(?:Process exited with code|Exit code:?)\s+(-?\d+)\b")
+
+
+def codex_exit(out):
+    """(код завершения или None, текст вывода) для результата вызова Codex: словарь или JSON с
+    `exit_code` на верхнем уровне либо в `metadata`, либо текст «Process exited with code N»."""
+    data = out
+    if isinstance(out, str):
+        head = CODEX_EXIT.search(out[:400])
+        if head:
+            return int(head.group(1)), " ".join(out[head.end():].split())[:300]
+        if len(out) < 2_000_000 and out.lstrip().startswith("{"):
+            try:
+                data = json.loads(out)
+            except ValueError:
+                return None, ""
+    if isinstance(data, dict):
+        code = data.get("exit_code")
+        if not isinstance(code, int) and isinstance(data.get("metadata"), dict):
+            code = data["metadata"].get("exit_code")
+        body = data.get("output") if isinstance(data.get("output"), str) else ""
+        return (code if isinstance(code, int) else None), " ".join(body.split())[:300]
+    return None, ""
 
 
 def parse_codex(path, s):
@@ -598,7 +640,10 @@ def parse_codex(path, s):
             s.add_call(ts, n, name, inp, p.get("call_id"), cwd)
         elif kind in ("function_call_output", "custom_tool_call_output"):
             out = p.get("output")
-            s.add_result(p.get("call_id"), out if isinstance(out, str) else json.dumps(out, ensure_ascii=False))
+            code, body = codex_exit(out)
+            text = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
+            failed = isinstance(code, int) and code != 0
+            s.add_result(p.get("call_id"), f"Exit code {code} {body}" if failed else text, error=failed)
 
 
 # ---------------------------------------------------------------- вывод
@@ -626,6 +671,67 @@ def mask_owner_values(s):
             o["text"] = "‹скрыто: значение отдельной репликой›"
             hidden += 1
     return hidden
+
+
+GUARD = re.compile(r"KB-ВХОД|KB-вход не подтверждён|ENTRY_NOT_CONFIRMED|ОБЩИЙ CHECKOUT|hook (?:error|blocked)")
+HARD_EXIT = re.compile(r"^Exit code (?:124|137|139|143)\b")
+DENIED = re.compile(r"(?i)doesn't want to proceed|was rejected|permission (?:to use|denied)|requires approval|"
+                    r"not approved|отклон[её]н")
+CORRECTION = re.compile(r"(?i)^(?:нет[,.! ]|не так\b|неверно|неправильно|ты ошиб|это ошибка|стоп\b|не надо\b|"
+                        r"зачем ты|почему ты|я (?:же )?(?:говорил|просил|сказал)|no[,. ]|wrong\b|that'?s not)")
+
+
+def journal_lines(s, tz):
+    """Кандидаты в журнал эксплуатации из событий сессии: (строки, число кандидатов).
+
+    8.4.1 (проекты компаний, 06 и 18.11.2026): журнал эксплуатации оставался заготовкой три недели при
+    десятках сбоев — наблюдения жили только в ответах владельцу. Здесь события, а не выводы: строку
+    журнала пишет агент, и только о том, что повторится или стоило работы."""
+    guards = [e for e in s.errors if GUARD.search(e["text"][:200])]
+    denied = [e for e in s.errors if not GUARD.search(e["text"][:200]) and DENIED.search(e["text"])]
+    failed = [e for e in s.errors if not GUARD.search(e["text"][:200]) and not DENIED.search(e["text"])]
+    groups = {}
+    for e in failed:
+        key = (e["tool"], e["brief"] or e["text"][:110])
+        groups.setdefault(key, []).append(e)
+    # Одиночный ненулевой код завершения — чаще поиск без совпадений или диагностика с кодом 1
+    # (пилот 18.11: два из трёх кандидатов были такими); в кандидаты идут повторы, убитые процессы,
+    # тайм-ауты и ошибки самих инструментов.
+    def is_lone(g):
+        return len(g) == 1 and g[0]["text"].startswith("Exit code") and not HARD_EXIT.match(g[0]["text"])
+    lone = [g for g in groups.values() if is_lone(g)]
+    ordered = sorted((g for g in groups.values() if not is_lone(g)), key=lambda g: (-len(g), g[0]["t"]))
+    fixes = [o for o in sorted(s.owner, key=lambda x: x["t"]) if CORRECTION.match(o["text"].strip())]
+    count = len(ordered) + bool(guards) + bool(denied) + bool(s.compactions) + len(fixes)
+    lines = [f"# Кандидаты в журнал эксплуатации — {count}", "",
+             "События сессии, не выводы. В журнал — одной строкой и только то, что повторится или стоило "
+             "работы: «сломалось» — цена, «сработало» — польза (защита остановила ошибку, проверка нашла "
+             "расхождение). Субагенты здесь не учтены.", ""]
+    if ordered:
+        lines += [f"## Ошибки инструментов — {sum(len(g) for g in ordered)}, групп {len(ordered)}", ""]
+        for g in ordered[:15]:
+            first = g[0]
+            lines.append(f"- ×{len(g)} · {first['tool']}" + (f" · {first['brief']}" if first["brief"] else "")
+                         + f" → {short(first['text'], 160)}  (первый раз {local(first['t'], tz)}, L{first['line']})")
+        if len(ordered) > 15:
+            lines.append(f"- … и ещё групп: {len(ordered) - 15}")
+        lines.append("")
+    if lone:
+        lines += [f"Одиночные ненулевые коды завершения: {len(lone)} — не показаны (поиск без совпадений, "
+                  "диагностика с кодом 1); повтор или убитый процесс попал бы в список выше.", ""]
+    if guards:
+        lines += [f"## Отказы защит и hook'ов — {len(guards)}", "",
+                  *[f"- {local(e['t'], tz)} · L{e['line']} · {e['brief'] or e['tool']} → {short(e['text'], 200)}"
+                    for e in guards[:8]], ""]
+    if denied:
+        lines += [f"## Отклонено владельцем или режимом разрешений — {len(denied)}", "",
+                  *[f"- {local(e['t'], tz)} · L{e['line']} · {e['tool']} · {e['brief']}" for e in denied[:8]], ""]
+    if s.compactions:
+        lines += [f"## Сжатий контекста — {s.compactions}", ""]
+    if fixes:
+        lines += [f"## Реплики владельца, похожие на поправку, — {len(fixes)}", "",
+                  *[f"- {local(o['t'], tz)} · L{o['line']} · {short(o['text'], 220)}" for o in fixes[:15]], ""]
+    return lines, count
 
 
 def questions(s):
@@ -768,6 +874,9 @@ def write_out(s, out, tz):
                           "Для каждого: ответ с датой и словами, «спрошено, ответа нет» в current "
                           "или «решено, но остановлено».", ""]
          + [f"- {local(t, tz)} · L{n} · {short(q, 300)}" for t, n, q in qs])
+
+    journal, s.journal_count = journal_lines(s, tz)
+    save("journal.md", journal)
 
     rel, removed = current_removed(s.root, s.first)
     save("current.md", [f"# Снято с current ({rel or 'current не найден'}) за время сессии, все авторы — "
@@ -920,7 +1029,10 @@ def main(argv=None):
     print(f"  файлов проекта записано: {len(s.writes)} (по git изменено ещё {len(getattr(s, 'uncounted', []))} — "
           f"охват записей частичный); вопросов агента: {len(questions(s))}; "
           f"скрыто значений, похожих на секреты: {hidden + hidden_values} (маска ловит не все)")
-    print(f"  кандидаты: {out} (owner.md, actions.md, writes.md, questions.md, current.md, parts/ — {parts})")
+    print(f"  кандидаты журнала эксплуатации: {getattr(s, 'journal_count', 0)} (journal.md: ошибки инструментов "
+          f"{len(s.errors)}, сжатий {s.compactions})")
+    print(f"  кандидаты: {out} (owner.md, actions.md, writes.md, questions.md, current.md, journal.md, "
+          f"parts/ — {parts})")
     print("Дальше по references/capture.md → close: у каждого пункта адрес в каноне или запись сейчас;"
           " commit и push; затем kb_session.py <корень> --done. Журнал и эти файлы в репозиторий не"
           " копируются: источник в каноне — «журнал сессии, дата».")
