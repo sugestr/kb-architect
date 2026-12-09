@@ -552,11 +552,26 @@ def review(root, chapter=None, agent=None, force=False, print_prompt=False):
     return 1 if failed else 0
 
 
+# Код: блок между ``` или ~~~ и строчный фрагмент между равными по длине рядами обратных кавычек.
+CODE_SPAN = re.compile(r"```.*?```|~~~.*?~~~|(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)", re.S)
+LINK_ADDRESS = re.compile(r"(?<!\\)(\[[^\[\]\n]*\])\((?=[^()\s]*[./#:])[^()\s]*\)")
+
+
 def chapter_words(text):
     """Последовательность слов главы без строки версии `<!-- v: … -->` и переносов: смена
-    версии и чистая правка формы её не меняют (8.4.0, продукт на Odoo 26.10 §3)."""
+    версии и чистая правка формы её не меняют (8.4.0, продукт на Odoo 26.10 §3). Адрес ссылки
+    `[текст](адрес)` в сравнение не входит: после деления главы у соседей меняются только адреса,
+    утверждения те же (8.4.2, проект 24.11.2026: пять глав перезаписаны вручную). Текст ссылки
+    сравнивается. Адресом считается только похожее на путь или URL (с точкой, косой чертой, `#` или
+    `:`), у ссылки с неэкранированной скобкой и вне кода: `arr[i](deny)`, `` `x[i](a.md)` `` и
+    `\\[т](a.md)` — не ссылки. Код с отступом в четыре пробела не распознаётся."""
     text = re.sub(r"^\s*<!--\s*v:[^>]*-->\s*\n?", "", text, count=1)
-    return text.split()
+    out, last = [], 0
+    for code in CODE_SPAN.finditer(text):
+        out += [LINK_ADDRESS.sub(r"\1()", text[last:code.start()]), code.group(0)]
+        last = code.end()
+    out.append(LINK_ADDRESS.sub(r"\1()", text[last:]))
+    return "".join(out).split()
 
 
 def carry_over(root, rel, by):
@@ -589,7 +604,7 @@ def carry_over(root, rel, by):
                                 date=datetime.date.today().isoformat(),
                                 by=f"{existing.get('by', '?')} (carry-over: {by})")
     write_record(root, data)
-    print(f"RECORDED: {rel} — отметка перенесена на новую версию (слова те же: строка версии или форма). "
+    print(f"RECORDED: {rel} — отметка перенесена на новую версию (слова те же: строка версии, форма или адреса ссылок). "
           f"Закоммить {RECORD} вместе с правкой главы.")
     return 0
 

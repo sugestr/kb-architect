@@ -1469,8 +1469,91 @@ def on_tool(event, agent):
 # Широкий add или commit -a в общем checkout уносит чужие правки под чужим сообщением —
 # третий отчёт класса (10.08, 25.09, 26.10: четыре случая за сутки). Чужое здесь — файлы,
 # изменённые до начала этой сессии и не закоммиченные.
-BROAD_GIT = re.compile(r"\bgit\b(?:\s+-C\s+\S+)?(?:\s+-c\s+\S+)*\s+(?:add\s+(?:-A\b|--all\b|-u\b|\.(?=\s|$))"
-                       r"|commit\s+(?:-a\b|--all\b|-am\b))")
+# 8.4.2: ключи в любом порядке и другие написания. `git add -v -A`, `git add -Av`, `git commit -qam`,
+# `git commit -m wip -a`, `git add ./`, `git add *`, `git add :/`, `git stage -A`, `git commit . -m wip`
+# проходили мимо защиты и на деле захватывали чужое (пробы второй сессии лаборатории 08.12.2026 против
+# настоящих bash и zsh). До широкого ключа или пути пропускаются любые слова того же шага: `-a` стоит и
+# после сообщения. В связке коротких ключей commit перед `a` допустимы только ключи без значения: `-ma` —
+# это сообщение «a». Общие ключи самого git перед подкомандой — в любом порядке и числе.
+WHOLE_TREE = r"(?:\.\.?/?|\*|:/)(?=[\s;&|)]|$)"
+BROAD_GIT = re.compile(
+    r"\bgit\b(?:\s+-[Cc]\s+\S+|\s+--(?:git-dir|work-tree|namespace)\s+\S+|\s+--[\w-]+(?:=\S+)?|\s+-[pP])*\s+"
+    r"(?:(?:add|stage)(?:[^\S\n]+[^\s;&|]+)*?[^\S\n]+(?:-[a-zA-Z]*[Au][a-zA-Z]*\b|--all\b|--update\b|" + WHOLE_TREE + r")"
+    r"|commit(?:[^\S\n]+[^\s;&|]+)*?[^\S\n]+(?:-[qvsneopiz]*a[a-zA-Z]*\b|--all\b|" + WHOLE_TREE + r"))")
+
+# 8.4.2: фраза, которая только упомянута. Защита смотрела текст команды и отклоняла чтение (проект
+# 24.11.2026: `grep -n "git add -A\|commit -a" … | sed -n 1,12p | head -3` отказан из-за чужого файла; за
+# месяц журналов сессий это единственный ложный отказ класса). Отказа нет, только когда защита знает всё,
+# от чего зависит ответ: кавычки разобраны однозначно, вне строк широкой команды нет, и каждый шаг —
+# текстовая команда чтения: свои аргументы она не исполняет и файлов не пишет. Любое сомнение — прежний
+# отказ: heredoc, комментарий, `$(…)` и обратные кавычки, скобки, `$'…'`, незакрытая кавычка, `bash -c`,
+# `eval`, `xargs`, `ssh`, `awk`, присваивание перед командой, запись (`>` в файл, `git commit -m "…"`),
+# Windows. `sed` — лишь в виде `sed -n 1,12p` без кавычек: у GNU sed команда `e` исполняет строку. `git` в
+# список не входит ни одной подкомандой: `git grep -O…` исполняет строку, `git diff` и `git log` запускают
+# программы из настроек (два независимых чтения 08.12.2026 нашли по обходу на каждой).
+QUIET_WORDS = frozenset("grep egrep fgrep rg cat head tail wc cut ls cd echo printf".split())
+QUIET_SED = re.compile(r"sed\s+-n\s+[0-9,$]+p(?:\s+[^\s\"-][^\s\"]*)*$")
+PLAIN_WORD = re.compile(r"[\w.*/:=+-]*")
+
+
+def unquoted(cmd):
+    """(команда с опустошёнными строками в кавычках, содержимое строк) либо None, когда кавычки нельзя
+    разобрать однозначно: heredoc, комментарий, обратная кавычка, `$'…'`, подстановка внутри строки."""
+    out, strings, i, n = [], [], 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if c == "\\":
+            nxt = cmd[i + 1:i + 2]
+            if nxt != "\n":                     # `\` + перевод строки — перенос длинной команды: строки склеиваются
+                out.append(nxt if nxt and PLAIN_WORD.fullmatch(nxt) else cmd[i:i + 2])   # `gi\t`, `\-A` — тот же знак
+            i += 2
+        elif c in "#`" or cmd.startswith("<<", i):
+            return None
+        elif c in "'\"":
+            if i and cmd[i - 1] == "$":
+                return None
+            j = i + 1
+            while j < n and cmd[j] != c:
+                j += 2 if c == '"' and cmd[j] == "\\" else 1
+            body = cmd[i + 1:j]
+            if j >= n or (c == '"' and ("`" in body or "$(" in body)):
+                return None
+            if PLAIN_WORD.fullmatch(body):      # кавычки вокруг одного слова и пустые оболочка просто снимает:
+                out.append(body)                # `git add "-A"`, `git "add" '.'`, `git a''dd -A` — та же команда
+            else:
+                strings.append(body)
+                out.append('""')
+            i = j + 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out), strings
+
+
+def mention_only(text):
+    """Команда с опустошёнными строками: каждый шаг — текстовая команда чтения."""
+    text = re.sub(r"\d*>&(?:\d+|-)|\d*>>?\s*/dev/null(?=\s|$)", " ", text)
+    if re.search(r"[(){}>]", text):         # подоболочка, подстановка, `${ команда; }`, `{a,b}`, запись в файл
+        return False
+    for step in re.split(r"[;&|\n]", text):
+        words = step.split()
+        if words and words[0] not in QUIET_WORDS and not QUIET_SED.match(step.strip()):
+            return False
+    return True
+
+
+def broad_git(cmd):
+    """Команда выполнит широкий add или commit -a. Фраза внутри строки, которую шаг не исполняет,
+    широкой командой не считается."""
+    if "git" not in re.sub(r"[\\'\"\n]", "", cmd):      # слово может быть разбито кавычками и `\`
+        return False
+    parsed = None if os.name == "nt" else unquoted(cmd)
+    if parsed is None:
+        return bool(BROAD_GIT.search(cmd.replace("\\\n", "")))
+    text, strings = parsed
+    if BROAD_GIT.search(text):
+        return True
+    return any(BROAD_GIT.search(s) for s in strings) and not mention_only(text)
 
 
 # Сужение `git add -A <пути>` до названных путей в 8.4.1 не вошло. Наблюдение было настоящим (проект
@@ -1488,7 +1571,7 @@ def shared_checkout_guard(event, roots, sid):
     if tool not in SHELL_TOOLS:
         return None
     cmd = command_of(event.get("tool_input") or {}) or ""
-    if not BROAD_GIT.search(cmd):
+    if not broad_git(cmd):
         return None
     for root in roots:
         state = load_state(sid, root)
@@ -1519,7 +1602,9 @@ def shared_checkout_guard(event, roots, sid):
                         f"начала этой сессии и не закоммиченные — {len(foreign)}: {shown}. Добавь только свои "
                         "пути явно (git add <пути>; git commit без -a); чужое оставь автору "
                         "(references/collaboration.md). Ключ `-A` с путями не нужен и тоже отклоняется: "
-                        "`git add <пути>` записывает и изменения, и удаления под названными путями.")
+                        "`git add <пути>` записывает и изменения, и удаления под названными путями. "
+                        "Если фраза только упомянута в сообщении коммита, heredoc или комментарии, отказ тот "
+                        "же: убери её из команды.")
     return None
 
 

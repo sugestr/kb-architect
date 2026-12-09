@@ -6424,5 +6424,182 @@ class Release841Tests(unittest.TestCase):
         self.assertNotIn("×2", text, "two different searches without a match are not one repeated error")
 
 
+class Release842Tests(unittest.TestCase):
+    """8.4.2 (08.12.2026): наблюдения очереди после 8.4.1 — проба второй сессии лаборатории и журнал
+    эксплуатации проекта 24.11. По тесту на пункт решения о выпуске; защита общего checkout кроме того
+    сверена с настоящими bash и zsh разностной проверкой лаборатории."""
+
+    setUp = RedesignTests.setUp
+    run_tool = RedesignTests.run_tool
+    git = RedesignTests.git
+    init_git = RedesignTests.init_git
+    save = RedesignTests.save
+    commit_at = KnowledgeDebts2609Tests.commit_at
+    debts = KnowledgeDebts2609Tests.debts
+    TODAY = KnowledgeDebts2609Tests.TODAY
+    project = ExecutableEntry0110Tests.project
+    env = ExecutableEntry0110Tests.env
+    hook = ExecutableEntry0110Tests.hook
+    start = ExecutableEntry0110Tests.start
+    tool = ExecutableEntry0110Tests.tool
+    marks = ExecutableEntry0110Tests.marks
+    confirm = ExecutableEntry0110Tests.confirm
+    bundle_of = ExecutableEntry0110Tests.bundle_of
+
+    def shared_checkout(self):
+        self.project()
+        self.git("add", "-A")
+        self.git("commit", "-qm", "fixture")
+        foreign = self.root / "kb" / "foreign.md"
+        foreign.write_text("чужое\n", encoding="utf-8")
+        old = time.time() - 3600
+        os.utime(foreign, (old, old))
+        first = self.bundle_of(self.start()["hookSpecificOutput"]["additionalContext"])
+        self.confirm("-".join(self.marks(first)), "--session", "s1", "--bundle", first)
+
+    # 1. ключи широкой команды в любом порядке
+    def test_01_broad_keys_in_any_order_are_refused(self):
+        self.shared_checkout()
+        for cmd in ("git add -v -A", "git add -Av", "git add -f -A", "git add --verbose --update", "git add -- .",
+                    "git commit -qam wip", "git commit -m wip -a", 'git commit -q -m "two words" -a',
+                    'git commit -qam "mention of commit -a"', 'git -c user.name="A B" add -A',
+                    "git add -A", "git add .", "git commit -am wip", "git commit --all -m x",
+                    # другие написания той же команды и кавычки вокруг одного слова
+                    "git add ./", "git add *", "git add :/", "git add ..", "git stage -A", "git add NOW.md -A",
+                    "git add kb/own.md .", "git add .; git commit -qm x", "git commit . -m wip",
+                    "git commit -m wip -- .", "git add '.'", 'git add "-A"', 'git "add" -A', 'git commit "-a" -m x',
+                    "git -c core.quotePath=false -C . add -A", "git --no-pager add -A", "git a''dd -A",
+                    # перенос длинной команды и обратная косая внутри слова
+                    "git add \\\n  -A", "git add \\\n  .", "git commit \\\n  -a -m wip",
+                    "git add kb/own.md \\\n  NOW.md \\\n  -A", "gi\\t add -A", "git add \\-A",
+                    "git add \\\n  -A # all", 'g"i"t add -A',
+                    "git --git-dir .git --work-tree . add -A"):
+            self.assertEqual(self.tool("Bash", command=cmd), "deny", cmd)
+        for cmd in ("git add -f kb/own.md", "git add --chmod=+x -- run.sh", "git commit -qm wip -- NOW.md",
+                    "git commit --amend --no-edit", "git commit -m x --allow-empty", "git commit -ma",
+                    'git commit -qm "use -a flag with care" -- NOW.md', "git commit -m x; ls -a",
+                    "git commit -m x && ls -a", "git commit -m x\nls -a", "git add *.md", "git add ./kb/own.md",
+                    "git add .gitignore", "git add ../x/a.md", "git add kb/ .github/", "git add :/kb/own.md",
+                    "git commit -m wip .gitignore", "git log --all -- add .", 'git commit -m "a . b" -- NOW.md',
+                    "git add \\\n  kb/own.md", "git commit -qm wip \\\n  -- NOW.md",
+                    "git commit -q -F - -- NOW.md <<'EOF'\n* bullet first\n- second\nEOF"):
+            self.assertEqual(self.tool("Bash", command=cmd), "allow", cmd)
+
+    # 2. фраза, только упомянутая в чтении, — не отказ; любое сомнение — прежний отказ
+    def test_02_a_phrase_only_mentioned_in_a_read_is_not_refused(self):
+        import kb_start
+        self.shared_checkout()
+        observed = ('grep -n "ignored\\|_private" kb/a.md | sed -n 1,12p | cut -c1-160; '
+                    'grep -n "git add -A\\|commit -a" kb/a.md | head -3')
+        for cmd in (observed, "grep -rn 'git add -A' kb | wc -l", 'echo "never run git add -A here"',
+                    'cd kb && grep -c "git add -A" a.md 2>&1 | tail -1', 'cat kb/a.md | grep -v "git add ." | head -2',
+                    'grep -c "git commit -am" kb/a.md 2>/dev/null', 'rg -n "git add --all" kb >/dev/null 2>&1',
+                    'grep -c "git add -A" kb/a.md &>/dev/null'):
+            self.assertEqual(self.tool("Bash", command=cmd), "allow", cmd)
+        for cmd in ('bash -c "git add -A"', "sh -c 'git add -A'", 'eval "git add -A"', 'echo "git add -A" | sh',
+                    'X="git add -A"; $X', 'echo "$(git add -A)"', "echo `git add -A`",
+                    'echo "git add -A" > run.sh; sh run.sh', 'grep -c "git add -A" kb/a.md; git add -A',
+                    'grep -c "git add -A" kb/a.md\ngit add .', 'grep -c "git add -A" kb/a.md && git add *',
+                    'git commit -m "mention git add -A" -a', 'git commit -m "mention git add -A" -- NOW.md',
+                    "git commit -F - <<'EOF'\nabout git add -A\nEOF", "git status # never git add -A",
+                    'echo \\" ; git add -A ; echo \\"', "awk 'BEGIN{system(\"git add -A\")}'",
+                    "sed -n '1e git add -A' kb/a.md", 'echo "git add -A" | sed e',
+                    'sed -n "/git add -A/p" kb/a.md', 'git grep -O"git add -A" x', 'git grep --open="git add -A" x',
+                    "git grep -nO'git add -A . #' a", 'git diff --ext-diff -- "git add -A"',
+                    'git log --oneline --grep="git add -A" | head -5', 'git show HEAD:NOW.md | grep -c "git commit -am"',
+                    'echo "git add -A" > .git/hooks/pre-commit', 'printf "git add -A" >> run.sh',
+                    'cat kb/a.md > copy.md; echo "git add -A" > note.txt', 'grep -c "git add -A" kb/a.md | sort -o x',
+                    'echo ${ bash -c "git add -A"; }', 'grep -c "git add -A" kb/{a,b}.md',
+                    "git -c alias.z='!git add -A' z", 'LC_ALL=C grep -c "git add -A" kb/a.md',
+                    '(grep -c "git add -A" kb/a.md)', "echo $'git add -A'",
+                    'grep "git add -A" kb/a.md | xargs -I{} git add -A', '{bash,-c,"git add -A"}',
+                    'ssh host "git add -A"', "python3 -c 'print(\"git add -A\")'",
+                    'grep -c "git add -A" kb/a.md &>out.txt', 'echo "git add -A" |& bash',
+                    "# it's\ngit commit -m 'msg' -a # don't", 'echo "$(true "b"; git commit -m "x" -a)"'):
+            self.assertEqual(self.tool("Bash", command=cmd), "deny", cmd)
+        got = self.hook({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                         "tool_input": {"command": 'git commit -m "mention git add -A" -- NOW.md'}})
+        self.assertIn("убери её из команды", got["hookSpecificOutput"]["permissionDecisionReason"])
+        with patch.object(kb_start.os, "name", "nt"):       # в другой оболочке кавычки читаются иначе
+            self.assertTrue(kb_start.broad_git('grep -c "git add -A" kb/a.md'))
+        self.assertFalse(kb_start.broad_git('grep -c "git add -A" kb/a.md'))
+
+    # 3. ветка и stash, названные во входе, — известная работа
+    def test_03_a_branch_or_stash_named_in_current_is_known_work_not_a_debt(self):
+        self.init_git()
+        self.save("CLAUDE.md", "# Rules\nkb_standard_version: 7.2.0\nвход: NOW.md\n")
+        self.save("NOW.md", "Обновлено: 2026-09-01\n")
+        self.save("kb/archive.md", "# Архив\nВетка `kept/idea` хранится намеренно.\n")
+        self.commit_at("2026-09-01", ".")
+        for name in ("draft/old-idea", "kept/idea", "dev", "only/there"):
+            self.git("checkout", "-qb", name, "main")
+            self.save(f"knowledge/{name.replace('/', '-')}.md", "# work\n")
+            self.commit_at("2026-09-10", "knowledge")
+        self.git("checkout", "-q", "main")
+        self.git("update-ref", "refs/remotes/origin/only/there", self.git("rev-parse", "only/there"))
+        self.git("branch", "-qD", "only/there")
+        self.git("remote", "add", "origin", str(self.base / "nowhere.git"))
+        self.save("NOW.md", "Обновлено: 2026-09-02\nhalf-done\n")
+        self.git("stash", "push", "-qm", "parked-bank-protocol-6.1.7")
+        work = self.debts()["work"]
+        self.assertEqual(sorted(b["branch"] for b in work["branches"]),
+                         ["dev", "draft/old-idea", "kept/idea", "origin/only/there"])
+        self.assertEqual(len(work["stashes"]), 1)
+        self.assertIn("git fetch --prune", self.run_tool("kb_debts.py").stdout)
+        self.save("NOW.md", "Обновлено: 2026-09-01\n"
+                  "- Ветка draft/old-idea — архив черновика, владелец продолжения — Вася.\n"
+                  "- Ветка `only/there` живёт только на сервере, хранится намеренно.\n"
+                  "- stash `parked-bank-protocol-6.1.7` ждёт решения владельца.\n"
+                  "- dev-окружение, kept/idea-2, kept/idea+next и файл kept/idea.md не трогаем.\n")
+        self.commit_at("2026-09-20", "NOW.md")
+        work = self.debts()["work"]
+        self.assertEqual(sorted(b["branch"] for b in work["branches"]), ["dev", "kept/idea"],
+                         "a name inside another word or only in an archive chapter is still a debt")
+        self.assertEqual(work["stashes"], [])
+        self.assertEqual(sorted(work["named"]["branches"]), ["draft/old-idea", "origin/only/there"])
+        self.assertEqual(len(work["named"]["stashes"]), 1)
+        out = self.run_tool("kb_debts.py").stdout
+        self.assertIn("названы в current и долгом не считаются: веток 2, stash 1", out)
+        self.assertIn("назови в current", out)
+        self.save("NOW.md", "Обновлено: 2026-09-01\n- Ветки `dev`, `kept/idea`, `draft/old-idea`, `origin/only/there` "
+                  "и stash `parked-bank-protocol-6.1.7` хранит Вася.\n")
+        self.commit_at("2026-09-21", "NOW.md")
+        work = self.debts()["work"]
+        self.assertEqual((work["branches"], work["stashes"], work["status"]), ([], [], "PASS"))
+
+    # 4. перенос отметки проверки при смене только адресов ссылок
+    def test_04_a_consistency_mark_carries_over_when_only_link_addresses_changed(self):
+        import kb_consistency
+        self.init_git()
+        self.save("CLAUDE.md", "# Rules\nkb_standard_version: 7.2.0\n")
+        self.save("kb/a.md", "# Глава\nПравило одно, см. [филиалы](13-filialy.md#mesta) и [сроки](sroki.md).\n")
+        self.commit_at("2026-10-01", ".")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(kb_consistency.main(["record", str(self.root), "kb/a.md", "--found", "0",
+                                                  "--confirmed", "0", "--fixed", "0", "--by", "test"]), 0)
+        self.save("kb/a.md", "# Глава\nПравило одно, см. [филиалы](13-filialy/mesta.md) и [сроки](sroki.md).\n")
+        self.commit_at("2026-10-28", ".")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = kb_consistency.main(["record", str(self.root), "kb/a.md", "--carry-over", "--by", "split"])
+        self.assertEqual(code, 0, buf.getvalue())
+        self.assertIn("адреса ссылок", buf.getvalue())
+        self.save("kb/a.md", "# Глава\nПравило одно, см. [офисы](13-filialy/mesta.md) и [сроки](sroki.md).\n")
+        self.commit_at("2026-10-29", ".")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = kb_consistency.main(["record", str(self.root), "kb/a.md", "--carry-over", "--by", "split"])
+        self.assertEqual(code, 2, "the text of a link is a word of the chapter")
+        self.assertIn("слова kb/a.md изменились", buf.getvalue())
+        words = kb_consistency.chapter_words
+        for before, after in (("Код: `arr[i](allow)`", "Код: `arr[i](deny)`"), ("f[i](allow)", "f[i](deny)"),
+                              ("```\nx[i](a.b)\n```", "```\nx[i](c.d)\n```"),
+                              ("Код: ``x[i](allow.md)``", "Код: ``x[i](deny.md)``"),
+                              ("~~~python\nx[i](allow.md)\n~~~", "~~~python\nx[i](deny.md)\n~~~"),
+                              ("Пример: \\[т](allow.md)", "Пример: \\[т](deny.md)")):
+            self.assertNotEqual(words(before), words(after), "code is not a link address")
+        self.assertEqual(words("см. [т](https://a.b/c) и [у](d.md#e)"), words("см. [т](https://f.g/h) и [у](i/d.md)"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

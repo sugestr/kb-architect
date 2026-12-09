@@ -11,7 +11,7 @@ project root: .
 канал правок: CORRECTIONS.md
 roles: PROJECT_ROLES.json
 knowledge routes: KNOWLEDGE_INDEX.json
-kb_standard_version: <номер установленного выпуска, например 8.4.1; ставится после приёмки>
+kb_standard_version: <номер установленного выпуска, например 8.4.2; ставится после приёмки>
 канал обновления скилла: GitHub public https://github.com/sugestr/kb-architect
 
 ### Полномочия и условия остановки

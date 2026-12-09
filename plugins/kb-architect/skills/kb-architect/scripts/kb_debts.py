@@ -423,12 +423,14 @@ def stranded(root, today, stale_days, dirty_hours=6):
     local = {ln.partition("\t")[0] for ln in refs.splitlines()}
     remote = git(top, "for-each-ref", "--format=%(refname:short)\t%(committerdate:short)",
                  "refs/remotes/") or ""
+    remote_only = set()
     for line in remote.splitlines():
         name = line.partition("\t")[0]
         short = name.split("/", 1)[-1]
         if name.endswith("/HEAD") or short in local or "/" not in name:
             continue
         refs += ("\n" if refs else "") + line
+        remote_only.add(name)
     # Squash-слияние оставляет коммиты «уникальными», хотя содержимое уже в
     # каноне; kb_check называет такие ветки «содержимое уже в каноне», и долг
     # не должен ему противоречить (ревью 7.3.0). Решает сверка содержимого.
@@ -453,7 +455,7 @@ def stranded(root, today, stale_days, dirty_hours=6):
             continue
         when = as_date(date)
         if cnt and when and (today - when).days >= stale_days:
-            branches.append({"branch": name, "unmerged_commits": cnt,
+            branches.append({"branch": name, "unmerged_commits": cnt, "remote_only": name in remote_only,
                              "last": when.isoformat(), "age": (today - when).days})
     branches.sort(key=lambda b: -b["age"])
     stale.sort(key=lambda w: -w["age"])
@@ -472,15 +474,46 @@ def stranded(root, today, stale_days, dirty_hours=6):
             upstream = {"ahead": ahead_n, "behind": behind_n}
     conflicts = [ln[3:] for ln in (git(top, "status", "--porcelain") or "").splitlines()
                  if ln[:2] in ("UU", "AA", "DU", "UD", "AU", "UA", "DD")]
+    # 8.4.2: ветка или stash, названные во входе, — известная работа, а не потерянная. Сводка советовала
+    # «назови владельца продолжения в current», но вход не читала, и совет ничего не менял (проект
+    # 24.11.2026; в лаборатории скилла тот же долг висел 45 дней при записи «хранится намеренно» во входе).
+    entry = kb_paths.locate(root, "entry")
+    known = entry.text() if entry.path else ""
+    names = [n for n in (git(top, "remote") or "").split()]
+    named = {"branches": [], "stashes": []}
+    for b in list(branches):
+        short = b["branch"].split("/", 1)[-1] if b["remote_only"] else b["branch"]
+        if any(named_in(known, x) for x in [b["branch"], short] + [f"{r}/{short}" for r in names]):
+            branches.remove(b)
+            named["branches"].append(b["branch"])
+    for line in list(stashes):
+        if named_in(known, line.partition(": ")[2].strip()):
+            stashes.remove(line)
+            named["stashes"].append(line)
     debt = bool(stale or branches or stashes or upstream or conflicts)
     return {"status": "DEBT" if debt else ("NOT_CHECKED" if unchecked else "PASS"),
             "worktrees": stale,
             "fresh_worktrees": len(worktrees) - len(stale),
             "fresh": [w for w in worktrees if w not in stale and not w["own"] and w["dirty"]],
-            "branches": branches,
+            "branches": branches, "named": named,
             "missing_worktrees": missing, "stashes": stashes, "upstream": upstream,
             "conflicts": conflicts, "unchecked": unchecked,
             "reason": f"git не ответил по {len(unchecked)} деревьям/веткам" if unchecked else None}
+
+
+def named_in(text, name):
+    """Имя ветки или сообщение stash названо во входе: в обратных кавычках либо отдельным словом, если имя
+    отличительное (от четырёх знаков, с дефисом, косой чертой, точкой, подчёркиванием или цифрой).
+    «dev» и «draft» без кавычек — обычные слова, а не имя ветки. Отдельное слово — между пробелами,
+    скобками, кавычками и знаками конца фразы: в имени ветки допустимы и `+`, `@`, `=`, поэтому
+    `foo-1+next` веткой `foo-1` не считается (независимое чтение 08.12.2026)."""
+    if not text or not name:
+        return False
+    if f"`{name}`" in text:
+        return True
+    if len(name) < 4 or not re.search(r"[-_./\d]", name):
+        return False
+    return bool(re.search(r"(?<![^\s(«„“\"'\[])" + re.escape(name) + r"(?=$|[\s)»“”\"'\],;:!?]|\.(?:\s|$))", text))
 
 
 def unique_commits(top, base, ref):
@@ -1120,10 +1153,17 @@ def summary_lines(d):
         if w.get("stashes"):
             parts.append(f"отложено в stash: {len(w['stashes'])} (старейшее "
                          f"{w['stashes'][-1][:10]})")
-        out.append("; ".join(parts) + ". Влей, закрой с записью причины или назови "
-                   "владельца продолжения в current")
+        out.append("; ".join(parts) + ". Влей или закрой с записью причины; ветку или stash, которые хранятся "
+                   "намеренно, назови в current — имя ветки или сообщение stash в обратных кавычках и "
+                   "владелец продолжения — тогда это сведение, а не долг")
     elif w["status"] == "PASS":
         clean.append("невлитой работы в worktree/ветках старше порога нет")
+    named = w.get("named") or {}
+    if named.get("branches") or named.get("stashes"):
+        clean.append(f"названы в current и долгом не считаются: веток {len(named.get('branches', []))}, "
+                     f"stash {len(named.get('stashes', []))} "
+                     f"({', '.join((named.get('branches', []) + [x[11:] for x in named.get('stashes', [])])[:4])}) — "
+                     "в current должны стоять владелец продолжения или причина хранения")
     if w.get("fresh"):
         clean.append(f"worktree с текущей незакоммиченной работой: {len(w['fresh'])} "
                      f"({', '.join(x['branch'] for x in w['fresh'][:4])}) — моложе срока; "
@@ -1216,7 +1256,9 @@ def print_report(d):
                   f"{w['unmerged_commits']} невлитых, активность {w['last_activity']}"
                   + (", MERGE_HEAD" if w["merge"] else ""))
         for b in d["work"].get("branches", [])[:10]:
-            print(f"    ветка {b['branch']} — {b['unmerged_commits']} невлитых, последний {b['last']}")
+            print(f"    ветка {b['branch']} — {b['unmerged_commits']} невлитых, последний {b['last']}"
+                  + (" (только на сервере; если ветка там уже удалена — git fetch --prune)"
+                     if b.get("remote_only") else ""))
         for c_ in d["work"].get("conflicts", [])[:5]:
             print(f"    конфликт слияния: {c_}")
         for s in d["work"].get("stashes", [])[:5]:
